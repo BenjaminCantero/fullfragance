@@ -8,40 +8,33 @@ import { ProductCard } from "./ProductCard";
 import { toProduct } from "./CatalogExplorer";
 import styles from "./catalog.module.css";
 
-const DEFAULT_CITY = { name: "Santiago", country: "Chile", lat: -33.4489, lon: -70.6693 };
+const noFavorites: string[] = [];
 
 export function FavoritesCatalog({ className }: { className?: string }) {
   const session = useOptionalSession();
-  const user = session?.user ?? null;
-  const [items, setItems] = useState<Comparison[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  // Funciona con o sin cuenta: sin cuenta, favorites viene de este navegador.
+  const favorites = session?.favorites ?? noFavorites;
+  const [loaded, setLoaded] = useState<{ favorites: string[]; items: Comparison[]; error: string } | null>(null);
+  const loading = favorites.length > 0 && loaded?.favorites !== favorites;
+  const items = loaded?.favorites === favorites ? loaded.items : [];
+  const error = loaded?.favorites === favorites ? loaded.error : "";
 
   useEffect(() => {
-    if (!user) {
-      setLoading(false);
-      return;
-    }
-    api.comparisons(user.city ?? DEFAULT_CITY)
-      .then(data => setItems(data.filter(item => [item.product.id, ...(item.product.aliases || [])].some(id => user.favorites.includes(id)))))
-      .catch(reason => setError(reason instanceof ApiError ? reason.message : "No se pudieron cargar tus favoritos."))
-      .finally(() => setLoading(false));
-  }, [user]);
+    // Sin favoritos no hay nada que pedir; el render lo resuelve.
+    if (!favorites.length) return;
+    let active = true;
+    // Sólo se piden los perfumes guardados, no el catálogo completo.
+    api.comparisonsByIds(favorites)
+      .then(items => { if (active) setLoaded({ favorites, items, error: "" }); })
+      .catch(reason => {
+        if (active) setLoaded({ favorites, items: [], error: reason instanceof ApiError ? reason.message : "No se pudieron cargar tus favoritos." });
+      });
+    return () => { active = false; };
+  }, [favorites]);
 
-  if (!user) {
-    return (
-      <div className={styles.emptyState}>
-        <span>♡</span>
-        <h2>Inicia sesión para ver tus favoritos</h2>
-        <p>Crea una cuenta o inicia sesión para guardar fragancias y monitorear sus cambios de precio.</p>
-        <Link href="/login">Iniciar sesión</Link>
-      </div>
-    );
-  }
-
-  if (loading) return <p className={styles.empty}>Cargando tus favoritos…</p>;
+  if (loading && favorites.length) return <p className={styles.empty}>Cargando tus favoritos…</p>;
   if (error) return <p className={styles.error}>{error}</p>;
-  if (!items.length) {
+  if (!favorites.length || !items.length) {
     return (
       <div className={styles.emptyState}>
         <span>♡</span>

@@ -18,9 +18,18 @@ router.post("/silk/sync-perfumes", requireAdmin, scraperController.syncSilkPerfu
 router.get("/elite/products", requireAdmin, scraperController.listElite);
 router.post("/elite/sync", requireAdmin, scraperController.syncElite);
 router.post("/elite/sync-perfumes", requireAdmin, scraperController.syncElitePerfumeCatalog);
+router.get("/leparis/products", requireAdmin, scraperController.listLeparis);
+router.post("/leparis/sync", requireAdmin, scraperController.syncLeparis);
+router.post("/leparis/sync-perfumes", requireAdmin, scraperController.syncLeparisPerfumeCatalog);
+router.get("/dreams/products", requireAdmin, scraperController.listDreams);
+router.post("/dreams/sync", requireAdmin, scraperController.syncDreams);
+router.post("/dreams/sync-perfumes", requireAdmin, scraperController.syncDreamsPerfumeCatalog);
 router.get("/cosmetic/products", requireAdmin, scraperController.listCosmetic);
 router.post("/cosmetic/sync", requireAdmin, scraperController.syncCosmetic);
 router.post("/cosmetic/sync-perfumes", requireAdmin, scraperController.syncCosmeticPerfumeCatalog);
+router.get("/avinari/products", requireAdmin, scraperController.listAvinari);
+router.post("/avinari/sync", requireAdmin, scraperController.syncAvinari);
+router.post("/avinari/sync-perfumes", requireAdmin, scraperController.syncAvinariPerfumeCatalog);
 router.get("/paris/products", requireAdmin, scraperController.listParis);
 router.post("/paris/sync", requireAdmin, scraperController.syncParis);
 router.post("/paris/sync-perfumes", requireAdmin, scraperController.syncParisPerfumeCatalog);
@@ -33,6 +42,9 @@ router.post("/preunic/sync-perfumes", requireAdmin, scraperController.syncPreuni
 router.get("/lodoro/products", requireAdmin, scraperController.listLodoro);
 router.post("/lodoro/sync", requireAdmin, scraperController.syncLodoro);
 router.post("/lodoro/sync-perfumes", requireAdmin, scraperController.syncLodoroPerfumeCatalog);
+router.get("/hites/products", requireAdmin, scraperController.listHites);
+router.post("/hites/sync", requireAdmin, scraperController.syncHites);
+router.post("/hites/sync-perfumes", requireAdmin, scraperController.syncHitesPerfumeCatalog);
 router.get("/sync-jobs/:jobId", requireAdmin, scraperController.getSyncJob);
 
 module.exports = router;

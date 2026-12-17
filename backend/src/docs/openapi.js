@@ -30,7 +30,7 @@ const errorResponses = {
 const openapi = {
   openapi: "3.0.3",
   info: {
-    title: "FullFragrance API",
+    title: "FullFragance API",
     version: "1.0.0",
     description:
       "API para autenticacion, catalogo, recomendaciones, favoritos, tiendas cercanas, precios y sincronizacion de scrapers.",
@@ -164,27 +164,75 @@ const openapi = {
     "/products": {
       get: {
         tags: ["Precios"],
-        summary: "Listar productos del catalogo",
-        security: bearerAuth,
+        summary: "Listar productos del catalogo (paginado)",
         parameters: [
-          {
-            name: "q",
-            in: "query",
-            schema: { type: "string" },
-            description: "Busqueda por nombre o marca.",
-          },
+          { name: "page", in: "query", schema: { type: "integer", minimum: 1, default: 1 } },
+          { name: "pageSize", in: "query", schema: { type: "integer", minimum: 1, maximum: 200, default: 50 } },
         ],
         responses: {
           200: {
-            description: "Productos disponibles",
+            description: "Una pagina de productos",
             content: {
               "application/json": {
                 schema: {
                   type: "object",
                   properties: {
-                    products: {
-                      type: "array",
-                      items: { $ref: "#/components/schemas/Product" },
+                    products: { type: "array", items: { $ref: "#/components/schemas/Product" } },
+                    total: { type: "integer" },
+                    page: { type: "integer" },
+                    pageSize: { type: "integer" },
+                    totalPages: { type: "integer" },
+                  },
+                },
+              },
+            },
+          },
+          ...errorResponses,
+        },
+      },
+    },
+    "/catalog/search": {
+      get: {
+        tags: ["Precios"],
+        summary: "Buscar en el catalogo con filtros, orden y paginacion",
+        parameters: [
+          { name: "q", in: "query", schema: { type: "string" }, description: "Busqueda por nombre o marca." },
+          { name: "brand", in: "query", schema: { type: "string" } },
+          { name: "cat", in: "query", schema: { type: "string" } },
+          { name: "gender", in: "query", schema: { type: "string", enum: ["Masculino", "Femenino", "Unisex"] } },
+          { name: "minPrice", in: "query", schema: { type: "number" } },
+          { name: "maxPrice", in: "query", schema: { type: "number" } },
+          { name: "store", in: "query", schema: { type: "string" }, description: "Una o varias tiendas separadas por |." },
+          { name: "size", in: "query", schema: { type: "integer" }, description: "Volumen en ml (los sets no cuentan)." },
+          { name: "concentration", in: "query", schema: { type: "string", enum: ["EDP", "EDT", "Parfum"] } },
+          { name: "minStores", in: "query", schema: { type: "integer", minimum: 1 } },
+          { name: "presentation", in: "query", schema: { type: "string", enum: ["individual", "set"] } },
+          { name: "comparison", in: "query", schema: { type: "string", enum: ["multiple"] } },
+          { name: "segment", in: "query", schema: { type: "string", enum: ["designer", "niche", "arabic"] } },
+          { name: "sort", in: "query", schema: { type: "string", enum: ["recommended", "price", "price-desc", "savings", "stores", "name", "name-desc"] } },
+          { name: "page", in: "query", schema: { type: "integer", minimum: 1, default: 1 } },
+          { name: "pageSize", in: "query", schema: { type: "integer", minimum: 1, maximum: 48, default: 12 } },
+        ],
+        responses: {
+          200: {
+            description: "Pagina de resultados y opciones de filtros",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    items: { type: "array", items: { $ref: "#/components/schemas/ComparisonItem" } },
+                    total: { type: "integer" },
+                    page: { type: "integer" },
+                    pageSize: { type: "integer" },
+                    totalPages: { type: "integer" },
+                    facets: {
+                      type: "object",
+                      properties: {
+                        brands: { type: "array", items: { type: "string" } },
+                        categories: { type: "array", items: { type: "string" } },
+                        stores: { type: "array", items: { type: "string" } },
+                      },
                     },
                   },
                 },
@@ -195,20 +243,53 @@ const openapi = {
         },
       },
     },
+    "/catalog/ids": {
+      get: {
+        tags: ["Precios"],
+        summary: "Ids de todos los perfumes (para el sitemap)",
+        parameters: [
+          { name: "minStores", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 20, default: 1 }, description: "Sólo perfumes presentes en al menos esta cantidad de tiendas." },
+        ],
+        responses: {
+          200: {
+            description: "Lista de ids",
+            content: { "application/json": { schema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } } } } } },
+          },
+          ...errorResponses,
+        },
+      },
+    },
+    "/catalog/stats": {
+      get: {
+        tags: ["Precios"],
+        summary: "Conteo de perfumes, comparables y tiendas del catálogo vigente",
+        responses: {
+          200: {
+            description: "Cifras del catálogo",
+            content: { "application/json": { schema: { type: "object", properties: { products: { type: "integer" }, comparable: { type: "integer" }, stores: { type: "array", items: { type: "string" } } } } } },
+          },
+          ...errorResponses,
+        },
+      },
+    },
     "/prices": {
       get: {
         tags: ["Precios"],
-        summary: "Comparar precios por ciudad o ubicacion",
+        summary: "Comparar precios online",
+        description: "Con `ids` devuelve esos perfumes (favoritos). Con `q` devuelve hasta 100 resultados. Sin parametros devuelve el catalogo completo y requiere rol admin.",
         security: bearerAuth,
         parameters: [
-          { $ref: "#/components/parameters/CityName" },
-          { $ref: "#/components/parameters/Latitude" },
-          { $ref: "#/components/parameters/Longitude" },
           {
             name: "q",
             in: "query",
             schema: { type: "string" },
-            description: "Busqueda por nombre o marca.",
+            description: "Busqueda por nombre o marca (maximo 100 resultados).",
+          },
+          {
+            name: "ids",
+            in: "query",
+            schema: { type: "string" },
+            description: "Ids separados por coma (maximo 200).",
           },
         ],
         responses: {
@@ -244,42 +325,13 @@ const openapi = {
             required: true,
             schema: { type: "string" },
           },
-          { $ref: "#/components/parameters/CityName" },
-          { $ref: "#/components/parameters/Latitude" },
-          { $ref: "#/components/parameters/Longitude" },
         ],
         responses: {
           200: {
-            description: "Detalle del perfume con precios",
+            description: "Detalle del perfume con precios actuales e historial diario",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/ProductPriceDetail" },
-              },
-            },
-          },
-          ...errorResponses,
-        },
-      },
-    },
-    "/users/me/city": {
-      put: {
-        tags: ["Usuarios"],
-        summary: "Actualizar ciudad del usuario",
-        security: bearerAuth,
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/CityRequest" },
-            },
-          },
-        },
-        responses: {
-          200: {
-            description: "Ciudad actualizada",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/UserResponse" },
               },
             },
           },
@@ -381,37 +433,6 @@ const openapi = {
                     recommendations: {
                       type: "array",
                       items: { $ref: "#/components/schemas/Recommendation" },
-                    },
-                  },
-                },
-              },
-            },
-          },
-          ...errorResponses,
-        },
-      },
-    },
-    "/stores": {
-      get: {
-        tags: ["Tiendas"],
-        summary: "Listar tiendas cercanas",
-        security: bearerAuth,
-        parameters: [
-          { $ref: "#/components/parameters/CityName" },
-          { $ref: "#/components/parameters/Latitude" },
-          { $ref: "#/components/parameters/Longitude" },
-        ],
-        responses: {
-          200: {
-            description: "Tiendas disponibles",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    stores: {
-                      type: "array",
-                      items: { $ref: "#/components/schemas/Store" },
                     },
                   },
                 },
@@ -665,31 +686,11 @@ const openapi = {
         bearerFormat: "JWT",
       },
     },
-    parameters: {
-      CityName: {
-        name: "cityName",
-        in: "query",
-        schema: { type: "string" },
-        description: "Ciudad para ajustar tiendas y precios.",
-      },
-      Latitude: {
-        name: "lat",
-        in: "query",
-        schema: { type: "number" },
-        description: "Latitud para busqueda por cercania.",
-      },
-      Longitude: {
-        name: "lon",
-        in: "query",
-        schema: { type: "number" },
-        description: "Longitud para busqueda por cercania.",
-      },
-    },
     schemas: {
       ApiStatus: {
         type: "object",
         properties: {
-          name: { type: "string", example: "FullFragrance API" },
+          name: { type: "string", example: "FullFragance API" },
           status: { type: "string", example: "ok" },
         },
       },
@@ -736,16 +737,6 @@ const openapi = {
           id: { type: "string" },
           name: { type: "string" },
           email: { type: "string", format: "email" },
-          city: {
-            type: "object",
-            nullable: true,
-            properties: {
-              name: { type: "string" },
-              country: { type: "string" },
-              lat: { type: "number" },
-              lon: { type: "number" },
-            },
-          },
           favorites: {
             type: "array",
             items: { type: "string" },
@@ -792,6 +783,16 @@ const openapi = {
             type: "array",
             items: { $ref: "#/components/schemas/Price" },
           },
+          minPrice: { type: "number" },
+          maxPrice: { type: "number" },
+          history: {
+            type: "array",
+            items: { $ref: "#/components/schemas/PriceHistoryPoint" },
+          },
+          storeHistory: {
+            type: "array",
+            items: { $ref: "#/components/schemas/StorePriceHistoryPoint" },
+          },
         },
       },
       ComparisonItem: {
@@ -816,6 +817,26 @@ const openapi = {
           available: { type: "boolean" },
         },
       },
+      PriceHistoryPoint: {
+        type: "object",
+        properties: {
+          date: { type: "string", format: "date" },
+          minPrice: { type: "number" },
+          maxPrice: { type: "number" },
+          storeName: { type: "string" },
+          available: { type: "boolean" },
+        },
+      },
+      StorePriceHistoryPoint: {
+        type: "object",
+        properties: {
+          date: { type: "string", format: "date" },
+          price: { type: "number" },
+          storeId: { type: "string" },
+          storeName: { type: "string" },
+          available: { type: "boolean" },
+        },
+      },
       FavoriteResponse: {
         type: "object",
         properties: {
@@ -824,16 +845,6 @@ const openapi = {
             type: "array",
             items: { type: "string" },
           },
-        },
-      },
-      CityRequest: {
-        type: "object",
-        required: ["name", "lat", "lon"],
-        properties: {
-          name: { type: "string", example: "Santiago" },
-          country: { type: "string", example: "Chile" },
-          lat: { type: "number", example: -33.4489 },
-          lon: { type: "number", example: -70.6693 },
         },
       },
       ScentQuizRequest: {
@@ -880,21 +891,6 @@ const openapi = {
             items: { $ref: "#/components/schemas/ScentNote" },
           },
           reason: { type: "string" },
-        },
-      },
-      Store: {
-        type: "object",
-        properties: {
-          id: { type: "string" },
-          name: { type: "string" },
-          address: { type: "string" },
-          city: { type: "string" },
-          lat: { type: "number" },
-          lon: { type: "number" },
-          distanceKm: { type: "number" },
-          website: { type: "string", format: "uri" },
-          phone: { type: "string" },
-          openingHours: { type: "string" },
         },
       },
       ScrapedProduct: {

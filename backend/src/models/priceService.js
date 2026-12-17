@@ -1,7 +1,7 @@
 const { getProducts, getProductById } = require("./catalogRepository");
-const { getStoresForCity } = require("./storeService");
-const { seededRandom, hashSeed } = require("../utils/geo");
+const { listPriceHistory } = require("../data/catalogDatabase");
 const { normalize } = require("./productMatcher");
+const affiliateRepository = require("./affiliateRepository");
 
 const SOURCE_STORES = {
   "falabella-cl": { storeId: "falabella-online", storeName: "Falabella" },
@@ -10,17 +10,15 @@ const SOURCE_STORES = {
   "silk-cl": { storeId: "silk-online", storeName: "Silk Perfumes" },
   "elite-cl": { storeId: "elite-online", storeName: "Elite Perfumes" },
   "cosmetic-cl": { storeId: "cosmetic-online", storeName: "Cosmetic" },
+  "avinari-cl": { storeId: "avinari-online", storeName: "Avinari" },
   "paris-cl": { storeId: "paris-online", storeName: "Paris" },
   "abc-cl": { storeId: "abc-online", storeName: "ABC" },
   "preunic-cl": { storeId: "preunic-online", storeName: "Preunic" },
   "lodoro-cl": { storeId: "lodoro-online", storeName: "L'Odoro" },
+  "leparis-cl": { storeId: "leparis-online", storeName: "Le Paris Parfums" },
+  "dreams-cl": { storeId: "dreams-online", storeName: "Dreams Parfums" },
+  "hites-cl": { storeId: "hites-online", storeName: "Hites" },
 };
-
-function priceFor(cityName, storeId, product) {
-  const rng = seededRandom(hashSeed(`${cityName}|${storeId}|${product.id}`));
-  const variation = (rng() - 0.5) * 0.35;
-  return Math.max(300, Math.round(product.basePrice * (1 + variation)));
-}
 
 function matchesProduct(product, productFilter) {
   if (!productFilter) return true;
@@ -30,6 +28,21 @@ function matchesProduct(product, productFilter) {
   if (!queryTokens.length) return true;
   const haystack = normalize([product.brand, product.name, product.category, product.unit].filter(Boolean).join(" "));
   return queryTokens.every((token) => haystack.includes(token));
+}
+
+// Primero las tiendas con stock y, dentro de cada grupo, de más barata a más
+// cara: así prices[0] es siempre la mejor compra posible y una tienda sin stock
+// no aparece como "más barata" en la tarjeta ni en el detalle.
+function byAvailabilityThenPrice(a, b) {
+  return Number(b.available) - Number(a.available) || a.price - b.price;
+}
+
+// Rango de precios de lo que se puede comprar. Si ninguna tienda tiene stock se
+// usa el rango completo para no dejar el perfume sin precio.
+function priceRange(prices) {
+  const buyable = prices.filter((price) => price.available);
+  const pool = (buyable.length ? buyable : prices).map((price) => price.price);
+  return pool.length ? { min: Math.min(...pool), max: Math.max(...pool) } : { min: null, max: null };
 }
 
 function pricesForRealProduct(product) {
@@ -46,7 +59,7 @@ function pricesForRealProduct(product) {
           productUrl: offer.productUrl,
         };
       })
-      .sort((a, b) => a.price - b.price);
+      .sort(byAvailabilityThenPrice);
   }
   const sourceStore = SOURCE_STORES[product.source];
   return product.price || product.basePrice
@@ -60,134 +73,152 @@ function pricesForRealProduct(product) {
     : [];
 }
 
-function pricesForProduct(cityName, stores, product) {
+function pricesForProduct(product) {
   if (SOURCE_STORES[product.source] || product.source === "multi-store") return pricesForRealProduct(product);
-  return stores.map((store) => ({
-    storeId: store.id,
-    storeName: store.name,
-    price: priceFor(cityName, store.id, product),
-    available: true,
-  })).sort((a, b) => a.price - b.price);
+  if (!product.basePrice) return [];
+  return [{
+    storeId: "catalog-reference",
+    storeName: "Precio referencial",
+    price: product.basePrice,
+    available: Boolean(product.available),
+  }];
 }
 
-async function getComparisonForCity({ cityName, lat, lon }, productFilter) {
-  const catalogProducts = await getProducts();
-  const matches = catalogProducts.filter((product) => matchesProduct(product, productFilter));
-  // Al haber datos reales, el catálogo debe priorizarlos frente al demo simulado.
-  const realProducts = matches.filter((product) => SOURCE_STORES[product.source] || product.source === "multi-store");
-  const products = realProducts.length ? realProducts : matches;
-  let stores = [];
-  if (products.some((product) => !SOURCE_STORES[product.source] && product.source !== "multi-store")) {
-    try {
-      stores = await getStoresForCity({ cityName, lat, lon });
-    } catch {
-      // Un producto real de marketplace sigue siendo útil aunque falle la búsqueda de sucursales OSM.
-    }
+function aggregatePriceHistory(records) {
+  const byDate = new Map();
+  for (const record of records) {
+    if (!(record.price > 0) || !record.date) continue;
+    const list = byDate.get(record.date) || [];
+    list.push(record);
+    byDate.set(record.date, list);
   }
-  return products.map((product) => {
-    const prices = pricesForProduct(cityName, stores, product);
-    const minPrice = prices[0]?.price ?? null;
-    const historyData = generatePriceHistory(product.id, minPrice || product.basePrice || 0);
+
+  return [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, entries]) => {
+    const available = entries.filter((entry) => entry.available);
+    const pool = available.length ? available : entries;
+    const sorted = [...pool].sort((a, b) => a.price - b.price);
+    const cheapest = sorted[0];
     return {
-      product,
-      prices,
-      minPrice,
-      maxPrice: prices[prices.length - 1]?.price ?? null,
-      opportunity: historyData.opportunity,
+      date,
+      minPrice: cheapest.price,
+      maxPrice: sorted[sorted.length - 1].price,
+      storeName: SOURCE_STORES[cheapest.source]?.storeName || cheapest.source,
+      available: available.length > 0,
     };
   });
 }
 
-function generatePriceHistory(productId, currentMinPrice) {
-  const price = currentMinPrice || 50000;
-  const history = [];
-  const today = new Date();
-  const seed = hashSeed(`history|${productId}`);
+async function historyRecordsForProduct(product) {
+  const offers = Array.isArray(product.offers)
+    ? product.offers.filter((offer) => offer.source && offer.sku && !offer.priceIsMock)
+    : [];
+  if (!offers.length) return [];
+  const observations = await Promise.all(
+    offers.map((offer) => listPriceHistory(offer.source, offer.sku))
+  );
+  return observations.flat();
+}
 
-  for (let i = 89; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
-    const dateStr = d.toISOString().split("T")[0];
+// El resumen diario sigue sirviendo para tarjetas y métricas, pero el gráfico
+// comparativo necesita conservar cada observación con su tienda. No se rellena
+// días sin sincronización: inventar precios entre dos mediciones sería engañoso.
+function storeHistoryForRecords(records) {
+  return records
+    .filter((record) => record.price > 0 && record.date)
+    .map((record) => {
+      const store = SOURCE_STORES[record.source];
+      return {
+        date: record.date,
+        price: record.price,
+        storeId: store?.storeId || `${record.source}-online`,
+        storeName: store?.storeName || record.source,
+        available: Boolean(record.available),
+      };
+    })
+    .sort((a, b) => a.date.localeCompare(b.date) || a.storeName.localeCompare(b.storeName));
+}
 
-    if (i === 0) {
-      history.push({ date: dateStr, price });
-      continue;
-    }
-
-    const rng = seededRandom(seed + i * 17);
-    const wave = Math.sin(i / 6) * 0.08;
-    const noise = (rng() - 0.5) * 0.06;
-    const flashSale = (i % 23 === 0) ? -0.15 : 0;
-    const factor = 1 + wave + noise + flashSale;
-    
-    const historicalPrice = Math.max(1000, Math.round((price * factor) / 100) * 100);
-    history.push({ date: dateStr, price: historicalPrice });
-  }
-
-  const points30 = history.slice(60);
-  const prices30 = points30.map((p) => p.price);
-  const prices90 = history.map((p) => p.price);
-
-  const min30 = Math.min(...prices30);
-  const min90 = Math.min(...prices90);
-  const avg30 = Math.round(prices30.reduce((a, b) => a + b, 0) / prices30.length);
-
-  let opportunity = {
-    code: "stable",
-    label: "📊 Precio estable",
-    type: "stable",
-  };
-
-  if (price <= min30) {
-    opportunity = { code: "lowest_30", label: "🔥 Precio más bajo en 30 días", type: "lowest_30" };
-  } else if (price <= min90) {
-    opportunity = { code: "lowest_90", label: "🔥 Precio más bajo en 90 días", type: "lowest_90" };
-  } else if (price < avg30 * 0.95) {
-    const pct = Math.round(((avg30 - price) / avg30) * 100);
-    opportunity = { code: "great_deal", label: `📉 ${pct}% más barato que el promedio`, type: "great_deal" };
-  } else if (price > avg30 * 1.05) {
-    opportunity = { code: "trending_up", label: "📈 Precio en alza", type: "trending_up" };
-  }
-
+// El listado sólo alimenta las tarjetas del catálogo. La descripción generada,
+// las notas olfativas resueltas y las ofertas crudas (ya representadas en
+// `prices`) sumaban la mayor parte de los bytes enviados y sólo las usa el
+// detalle, que se pide producto a producto.
+function listProduct(product) {
   return {
-    history,
-    history30d: points30,
-    history90d: history,
-    min30d: min30,
-    min90d: min90,
-    avg30d: avg30,
-    opportunity,
+    id: product.id,
+    name: product.name,
+    brand: product.brand,
+    unit: product.unit,
+    basePrice: product.basePrice,
+    category: product.category,
+    gender: product.gender,
+    notes: product.notes,
+    notesInferred: product.notesInferred,
+    source: product.source,
+    imageUrl: product.imageUrl,
+    imageUrls: product.imageUrls,
+    available: product.available,
+    priceIsMock: product.priceIsMock,
+    matchedStores: product.matchedStores,
+    aliases: product.aliases,
   };
 }
 
-async function getComparisonForProduct({ cityName, lat, lon }, productId) {
+// El catálogo sin filtro es lo que piden el explorador, favoritos y el panel
+// admin en cada visita. `getProducts()` devuelve siempre el mismo arreglo hasta
+// que un scraper invalida el caché, así que su identidad sirve de marca de
+// versión: si cambia, este resultado se recomputa solo.
+let cachedComparison = null;
+let cachedComparisonSource = null;
+
+async function getComparison(productFilter) {
+  const catalogProducts = await getProducts();
+  if (!productFilter && cachedComparisonSource === catalogProducts) return cachedComparison;
+
+  const matches = catalogProducts.filter((product) => matchesProduct(product, productFilter));
+  // Al haber datos reales, el catálogo debe priorizarlos frente al demo simulado.
+  const realProducts = matches.filter((product) => SOURCE_STORES[product.source] || product.source === "multi-store");
+  const products = realProducts.length ? realProducts : matches;
+  const comparison = products.map((product) => {
+    const prices = pricesForProduct(product);
+    const range = priceRange(prices);
+    return {
+      product: listProduct(product),
+      // La tarjeta imprime tienda, precio y si hay stock (para no destacar una
+      // tienda agotada); el enlace y la etiqueta de oportunidad viven en el
+      // detalle, que se pide por producto.
+      prices: prices.map(({ storeId, storeName, price, available }) => ({ storeId, storeName, price, available })),
+      minPrice: range.min,
+      maxPrice: range.max,
+    };
+  });
+
+  if (!productFilter) {
+    cachedComparisonSource = catalogProducts;
+    cachedComparison = comparison;
+  }
+  return comparison;
+}
+
+async function getComparisonForProduct(productId) {
   const product = await getProductById(productId);
   if (!product) return null;
-  let prices = [];
-  if (SOURCE_STORES[product.source] || product.source === "multi-store") {
-    prices = pricesForRealProduct(product);
-  } else {
-    const stores = await getStoresForCity({ cityName, lat, lon });
-    prices = pricesForProduct(cityName, stores, product);
-  }
+  const prices = pricesForProduct(product);
+  const range = priceRange(prices);
 
-  const currentMinPrice = prices[0]?.price || product.basePrice || 0;
-  const historyData = generatePriceHistory(product.id, currentMinPrice);
+  const currentMinPrice = range.min || product.basePrice || 0;
+  const historyRecords = await historyRecordsForProduct(product);
+  const history = aggregatePriceHistory(historyRecords);
+  const storeHistory = storeHistoryForRecords(historyRecords);
 
   return {
     product,
     prices,
+    affiliateLinks: await affiliateRepository.forProduct(product),
     minPrice: currentMinPrice,
-    maxPrice: prices[prices.length - 1]?.price || currentMinPrice,
-    priceHistory: historyData.history90d,
-    priceHistory30d: historyData.history30d,
-    opportunity: historyData.opportunity,
-    stats: {
-      min30d: historyData.min30d,
-      min90d: historyData.min90d,
-      avg30d: historyData.avg30d,
-    },
+    maxPrice: range.max || currentMinPrice,
+    history,
+    storeHistory,
   };
 }
 
-module.exports = { getComparisonForCity, getComparisonForProduct, generatePriceHistory };
+module.exports = { getComparison, getComparisonForProduct, pricesForProduct, priceRange, aggregatePriceHistory };

@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import type { Product } from "../domain/product";
+import { BrandIcon } from "@/shared/components/BrandIcon";
 import { Icon } from "@/shared/components/Icon";
+import { useImageFallback } from "@/shared/hooks/useImageFallback";
 import { FavoriteButton } from "./FavoriteButton";
 import styles from "./catalog.module.css";
 
@@ -16,21 +18,18 @@ interface ProductCardProps {
 }
 
 export function ProductCard({ product, recommendation = false, href }: ProductCardProps) {
+  const soldOut = product.available === false;
   const detailHref = href ?? `/perfumes/${product.id}`;
   const imageCandidates = useMemo(
     () => [...new Set(product.imageCandidates?.filter(Boolean) || (product.image ? [product.image] : []))],
     [product.image, product.imageCandidates]
   );
-  const [failedImages, setFailedImages] = useState<string[]>([]);
-  const image = imageCandidates.find((candidate) => !failedImages.includes(candidate));
-
-  // Al recibir nuevos datos para el mismo producto, vuelve a intentar las URLs.
-  useEffect(() => setFailedImages([]), [product.id, imageCandidates]);
+  const { image, markFailed } = useImageFallback(imageCandidates);
 
   return (
-    <article className={`${styles.card} ${recommendation ? styles.recommendation : ""}`}>
+    <article className={`${styles.card} ${soldOut ? styles.cardSoldOut : ""} ${recommendation ? styles.recommendation : ""}`}>
       <div className={styles.imageWrap}>
-        <Link href={detailHref} aria-label={`Ver ${product.name}`}>
+        <Link prefetch={false} href={detailHref} aria-label={`Ver ${product.name}`}>
           {image ? (
             <Image
               src={image}
@@ -38,49 +37,54 @@ export function ProductCard({ product, recommendation = false, href }: ProductCa
               alt={`Perfume ${product.name} de ${product.brand}`}
               fill
               sizes="(max-width: 700px) 100vw, 400px"
-              onError={() => setFailedImages((failed) => failed.includes(image) ? failed : [...failed, image])}
+              onError={() => markFailed(image)}
             />
           ) : (
-            <span className={styles.imagePlaceholder}>FF</span>
+            <span className={styles.imagePlaceholder}><BrandIcon size={56} /></span>
           )}
         </Link>
-        {product.badge && <span className={styles.badge}>{product.badge}</span>}
+        {product.badge && (
+          <span className={`${styles.badge} ${product.badgeTone === "single" ? styles.badgeSingle : ""}`}>{product.badge}</span>
+        )}
         <FavoriteButton productId={product.id} aliases={product.aliases} />
       </div>
       <div className={styles.cardBody}>
+        {soldOut && <span className={styles.stockBadge}>Sin stock</span>}
         <div className={styles.cardHeader}>
-          <p className="eyebrow">{product.brand}</p>
-          <h3>{product.name}</h3>
-          <p className={styles.notes}>{product.size ? `${product.size} · ` : ""}{product.notes.join(", ")}</p>
+          <small className={styles.cardBrand}>{product.brand}</small>
+          <h3><Link prefetch={false} href={detailHref}>{product.name}</Link></h3>
+          {[product.size, ...product.notes].filter(Boolean).length > 0 && (
+            <p className={styles.notes}>{[product.size, ...product.notes].filter(Boolean).join(" · ")}</p>
+          )}
         </div>
         <div className={styles.prices}>
+          {soldOut && product.prices.length > 0 && <small className={styles.lastKnownPrice}>Últimos precios conocidos</small>}
           {product.prices.length ? (
             <>
               {product.prices.map((price, index) => (
                 <div
-                  className={`${styles.priceRow} ${index === 0 ? styles.bestPriceRow : ""}`}
+                  className={`${styles.priceRow} ${index === 0 && !soldOut ? styles.bestPriceRow : ""}`}
                   key={price.id ?? `${price.store}-${price.price}-${index}`}
                 >
-                  <span className={styles.storeName}>
+                  <span className={styles.storeName} title={index === 0 && !soldOut ? `Más barato en ${price.store}` : undefined}>
                     {price.store}
-                    {index === 0 ? <em className={styles.bestBadge}>Mejor precio</em> : price.offer && <em>Oferta</em>}
                   </span>
                   <strong>{price.price}</strong>
                 </div>
               ))}
               {product.extraStoreCount ? (
-                <p className={styles.moreStores}>+{product.extraStoreCount} {product.extraStoreCount === 1 ? "tienda más" : "tiendas más"} en el detalle</p>
+                <p className={styles.moreStores}>y {product.extraStoreCount} {product.extraStoreCount === 1 ? "tienda más" : "tiendas más"}</p>
               ) : null}
             </>
           ) : (
-            <div className={styles.priceRow}><span>Tienda</span><strong>Precio pendiente</strong></div>
+            <div className={styles.priceRow}><span className={styles.storeName}>Tienda</span><strong>{soldOut ? "Sin stock" : "Precio pendiente"}</strong></div>
           )}
         </div>
-        <Link className={styles.storeButton} href={detailHref}>
+        <Link prefetch={false} className={styles.storeButton} href={detailHref}>
           {recommendation ? (
             <><span>Comparar</span><Icon name="chart" size={16} /></>
           ) : (
-            <><span>Ver precios y tiendas</span><Icon name="arrow" size={16} /></>
+            <><span>Ver precios</span><Icon name="arrow" size={16} /></>
           )}
         </Link>
       </div>

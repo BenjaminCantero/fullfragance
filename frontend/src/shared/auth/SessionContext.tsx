@@ -1,24 +1,36 @@
 "use client";
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
 import { api, session } from "@/shared/api/client";
-import type { City, User } from "@/shared/api/types";
+import type { User } from "@/shared/api/types";
+import { getGuestFavorites, toggleGuestFavorite } from "@/shared/favorites/guestFavorites";
 
 type SessionValue = {
   user: User | null;
+  favorites: string[];
   isFavorite: (id: string, aliases?: string[]) => boolean;
   toggleFavorite: (id: string) => Promise<void>;
   updateProfile: (profile: { name: string }) => Promise<void>;
   changePassword: (passwords: { currentPassword: string; newPassword: string }) => Promise<void>;
   deleteAccount: (confirmation: string) => Promise<void>;
-  updateCity: (city: City) => Promise<void>;
   refreshUser: () => Promise<User | null>;
   logout: () => void;
 };
 
 const SessionContext = createContext<SessionValue | null>(null);
+const noSubscription = () => () => {};
+const clientSnapshot = () => true;
+const serverSnapshot = () => false;
 
 export function SessionProvider({ initialUser, children }: { initialUser: User | null; children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(initialUser);
+  const [guestFavorites, setGuestFavorites] = useState<string[] | null>(null);
+
+  // Se lee después de montar (no en el render del servidor) para no romper
+  // la hidratación: localStorage no existe en el servidor.
+  const hydrated = useSyncExternalStore(noSubscription, clientSnapshot, serverSnapshot);
+  const storedFavorites = useMemo(() => guestFavorites ?? (hydrated && !user ? getGuestFavorites() : []), [guestFavorites, hydrated, user]);
+
+  const favorites = user?.favorites ?? storedFavorites;
 
   const refreshUser = useCallback(async () => {
     if (!session.hasToken()) {
@@ -36,16 +48,22 @@ export function SessionProvider({ initialUser, children }: { initialUser: User |
     }
   }, []);
 
-  const logout = useCallback(() => {
-    session.clear();
+  const logout = useCallback(async () => {
+    await session.clear();
     setUser(null);
   }, []);
 
   const value = useMemo<SessionValue>(() => ({
     user,
-    isFavorite: (id, aliases = []) => Boolean(user && [id, ...aliases].some(candidate => user.favorites.includes(candidate))),
+    favorites,
+    isFavorite: (id, aliases = []) => [id, ...aliases].some(candidate => favorites.includes(candidate)),
     toggleFavorite: async id => {
-      if (!user) throw new Error("Debes iniciar sesión para guardar favoritos.");
+      // Sin cuenta: el favorito queda en este navegador (localStorage), no en
+      // el servidor. Con cuenta, se sincroniza como antes.
+      if (!user) {
+        setGuestFavorites(toggleGuestFavorite(id));
+        return;
+      }
       const result = await api.toggleFavorite(id);
       setUser(current => current ? ({ ...current, favorites: result.favorites }) : current);
     },
@@ -64,14 +82,9 @@ export function SessionProvider({ initialUser, children }: { initialUser: User |
       session.clear();
       setUser(null);
     },
-    updateCity: async city => {
-      if (!user) throw new Error("Debes iniciar sesión para guardar tu ciudad.");
-      const updated = await api.setCity(city);
-      setUser(updated);
-    },
     refreshUser,
     logout,
-  }), [user, refreshUser, logout]);
+  }), [user, favorites, refreshUser, logout]);
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

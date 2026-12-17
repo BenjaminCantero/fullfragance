@@ -15,26 +15,69 @@ const memoryStore = {
   baseProducts: [],
   chains: [],
   scrapedProducts: new Map(), // key: `${source}:${sku}`
+  priceHistory: new Map(), // key: `${source}:${sku}:${observed_on}`
   appMetadata: new Map(),
   analyticsEvents: [],
+  outboundClicks: [],
+  reviews: [],
 };
+const FALLBACK_DATA_PATH = path.join(__dirname, "local-data.json");
+
+function loadPersistentFallback() {
+  if (!fs.existsSync(FALLBACK_DATA_PATH)) return false;
+  try {
+    const saved = JSON.parse(fs.readFileSync(FALLBACK_DATA_PATH, "utf-8"));
+    memoryStore.users = saved.users || [];
+    memoryStore.olfactoryNotes = saved.olfactoryNotes || [];
+    memoryStore.baseProducts = saved.baseProducts || [];
+    memoryStore.chains = saved.chains || [];
+    memoryStore.scrapedProducts = new Map(saved.scrapedProducts || []);
+    memoryStore.priceHistory = new Map(saved.priceHistory || []);
+    memoryStore.appMetadata = new Map(saved.appMetadata || []);
+    memoryStore.analyticsEvents = saved.analyticsEvents || [];
+    memoryStore.outboundClicks = saved.outboundClicks || [];
+    memoryStore.reviews = saved.reviews || [];
+    return true;
+  } catch (error) {
+    console.warn("No se pudo leer el respaldo local; se reconstruirá:", error.message);
+    return false;
+  }
+}
+
+function savePersistentFallback() {
+  const data = {
+    users: memoryStore.users,
+    olfactoryNotes: memoryStore.olfactoryNotes,
+    baseProducts: memoryStore.baseProducts,
+    chains: memoryStore.chains,
+    scrapedProducts: [...memoryStore.scrapedProducts.entries()],
+    priceHistory: [...memoryStore.priceHistory.entries()],
+    appMetadata: [...memoryStore.appMetadata.entries()],
+    analyticsEvents: memoryStore.analyticsEvents,
+    outboundClicks: memoryStore.outboundClicks,
+    reviews: memoryStore.reviews,
+  };
+  fs.writeFileSync(FALLBACK_DATA_PATH, JSON.stringify(data, null, 2));
+}
 
 function getPool() {
   if (!pool) {
     const config = env.databaseUrl
       ? { connectionString: env.databaseUrl }
       : {
-          host: env.pgHost,
-          port: env.pgPort,
-          database: env.pgDatabase,
-          user: env.pgUser,
-          password: env.pgPassword,
-        };
-    
-    // Connection timeout corto para detectar rápidamente si no hay servidor PG activo
+        host: env.pgHost,
+        port: env.pgPort,
+        database: env.pgDatabase,
+        user: env.pgUser,
+        password: env.pgPassword,
+      };
+
+    // En desarrollo, timeout corto para detectar rápido si no hay Postgres local (fallback a memoria).
+    // En producción, Supabase está a varios saltos de red (Render Oregon -> Supabase São Paulo) y
+    // un timeout de 2s corta conexiones válidas, sobre todo al despertar de estar dormido (free tier).
     pool = new Pool({
       ...config,
-      connectionTimeoutMillis: 2000,
+      connectionTimeoutMillis: env.isProduction ? 15000 : 2000,
       max: 10,
     });
 
@@ -48,10 +91,31 @@ function getPool() {
 async function query(text, params) {
   await ensureInitialized();
   if (useMemoryFallback) {
-    return memoryQuery(text, params);
+    // Acepta también la forma { text, values, binary } de pg.
+    return typeof text === "object" ? memoryQuery(text.text, text.values) : memoryQuery(text, params);
   }
   const p = getPool();
   return p.query(text, params);
+}
+
+// Ejecuta fn con una función de consulta ligada a una transacción: o se
+// aplican todas las consultas o ninguna, y los lectores no ven estados a
+// medias. El respaldo en memoria no tiene transacciones; ahí corre directo.
+async function transaction(fn) {
+  await ensureInitialized();
+  if (useMemoryFallback) return fn(memoryQuery);
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn((text, params) => client.query(text, params));
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function initDatabase() {
@@ -101,11 +165,11 @@ async function initDatabase() {
           picture TEXT,
           role VARCHAR(50) NOT NULL DEFAULT 'customer',
           session_version INTEGER NOT NULL DEFAULT 0,
-          city JSONB,
           favorites JSONB NOT NULL DEFAULT '[]'::jsonb,
           scent_preferences JSONB,
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE users DROP COLUMN IF EXISTS city;
 
         CREATE TABLE IF NOT EXISTS scraped_products (
           source VARCHAR(100) NOT NULL,
@@ -118,6 +182,7 @@ async function initDatabase() {
           image_url TEXT,
           available BOOLEAN NOT NULL DEFAULT FALSE,
           product_url TEXT NOT NULL,
+          description TEXT,
           raw_json JSONB,
           first_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -126,6 +191,43 @@ async function initDatabase() {
 
         CREATE INDEX IF NOT EXISTS idx_scraped_products_source_seen
           ON scraped_products(source, last_seen_at DESC);
+
+        -- Copia comprimida (gzip) de las filas que el catálogo lee de cada
+        -- tienda, con la huella de scraped_products al momento de escribirla.
+        -- Arrancar o recargar una tienda lee ~1/5 de los bytes en vez de las filas.
+        CREATE TABLE IF NOT EXISTS catalog_snapshots (
+          source TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          rows_gz BYTEA NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- Perfumes de cada tienda que no se guardan en scraped_products por
+        -- no estar en otra tienda: sólo sku, marca, nombre y presentación, en
+        -- gzip. Sirven para que la próxima sincronización de otra tienda los
+        -- pueda emparejar.
+        CREATE TABLE IF NOT EXISTS catalog_singles (
+          source TEXT PRIMARY KEY,
+          item_count INTEGER NOT NULL,
+          rows_gz BYTEA NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS price_history (
+          source VARCHAR(100) NOT NULL,
+          sku VARCHAR(255) NOT NULL,
+          observed_on DATE NOT NULL,
+          price INTEGER NOT NULL CHECK (price > 0),
+          currency VARCHAR(10) NOT NULL DEFAULT 'CLP',
+          available BOOLEAN NOT NULL DEFAULT FALSE,
+          observed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (source, sku, observed_on)
+        );
+
+        -- La clave primaria (source, sku, observed_on) ya cubre estas consultas;
+        -- el índice extra duplicaba espacio en disco.
+        DROP INDEX IF EXISTS idx_price_history_product_date;
+
 
         CREATE TABLE IF NOT EXISTS app_metadata (
           key VARCHAR(100) PRIMARY KEY,
@@ -142,12 +244,32 @@ async function initDatabase() {
         CREATE INDEX IF NOT EXISTS idx_analytics_events_occurred_at
           ON analytics_events(occurred_at DESC);
 
+        -- Reseñas públicas del sitio: nacen pendientes y sólo se muestran
+        -- cuando un administrador las aprueba.
+        CREATE TABLE IF NOT EXISTS reviews (
+          id BIGSERIAL PRIMARY KEY,
+          name VARCHAR(40) NOT NULL,
+          body VARCHAR(600) NOT NULL,
+          approved BOOLEAN NOT NULL DEFAULT false,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reviews_approved_created
+          ON reviews(approved, created_at DESC);
+
         CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id
           ON users(google_id) WHERE google_id IS NOT NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
+          ON users(LOWER(email));
       `);
+
+      await p.query(fs.readFileSync(path.join(__dirname, "../../scripts/migrations/001-outbound-clicks.sql"), "utf8"));
 
       // Compatible con instalaciones creadas antes de la revocación de sesiones.
       await p.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0");
+      // Compatible con instalaciones creadas antes de guardar la descripción de la tienda.
+      await p.query("ALTER TABLE scraped_products ADD COLUMN IF NOT EXISTS description TEXT");
 
       // Migrar datos legados desde db.json y catalog.sqlite si existen y la BD está limpia
       await seedAndMigrateFromLegacy(p);
@@ -155,7 +277,7 @@ async function initDatabase() {
     } catch (err) {
       const allowMemoryFallback = process.env.NODE_ENV === "test" || process.env.ALLOW_MEMORY_FALLBACK === "true";
       if (allowMemoryFallback) {
-        console.warn("PostgreSQL no disponible, activando modo memoria para continuar:", err.message);
+        console.warn("PostgreSQL no disponible, activando respaldo local persistente:", err.message);
         useMemoryFallback = true;
         seedMemoryFromLegacy();
         isInitialized = true;
@@ -219,8 +341,8 @@ async function seedAndMigrateFromLegacy(p) {
       // Migrar usuarios si existen en db.json
       for (const user of legacyData.users || []) {
         await p.query(
-          `INSERT INTO users (id, name, email, password_hash, google_id, picture, role, city, favorites, scent_preferences, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          `INSERT INTO users (id, name, email, password_hash, google_id, picture, role, favorites, scent_preferences, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            ON CONFLICT (email) DO NOTHING`,
           [
             user.id,
@@ -230,7 +352,6 @@ async function seedAndMigrateFromLegacy(p) {
             user.googleId || null,
             user.picture || null,
             user.role || "customer",
-            user.city ? JSON.stringify(user.city) : null,
             JSON.stringify(user.favorites || []),
             user.scentPreferences ? JSON.stringify(user.scentPreferences) : null,
             user.createdAt || new Date().toISOString(),
@@ -286,6 +407,7 @@ async function seedAndMigrateFromLegacy(p) {
 }
 
 function seedMemoryFromLegacy() {
+  if (loadPersistentFallback()) return;
   try {
     const { DEFAULT_DATA, DB_PATH } = require("./database");
     let legacyData = DEFAULT_DATA;
@@ -296,6 +418,7 @@ function seedMemoryFromLegacy() {
     memoryStore.baseProducts = legacyData.products || DEFAULT_DATA.products;
     memoryStore.chains = legacyData.chains || DEFAULT_DATA.chains;
     memoryStore.users = legacyData.users || [];
+    savePersistentFallback();
   } catch {
     // Usar defaults
   }
@@ -304,6 +427,31 @@ function seedMemoryFromLegacy() {
 // Emulador mínimo para memoria si PostgreSQL no está disponible
 function memoryQuery(text, params = []) {
   const sql = text.trim();
+  if (sql.includes("INSERT INTO analytics_outbound_clicks")) {
+    memoryStore.outboundClicks.push({ store_id: params[0], product_id: params[1], page: params[2], occurred_at: new Date().toISOString() });
+    savePersistentFallback();
+    return { rows: [] };
+  }
+  if (sql.includes("FROM analytics_outbound_clicks")) {
+    const [since30, since7, until] = params.map(value => new Date(value).getTime());
+    const groups = new Map();
+    for (const event of memoryStore.outboundClicks) {
+      const time = new Date(event.occurred_at).getTime();
+      if (time < since30 || time > until) continue;
+      for (const dimension of ["store_id", "product_id"]) {
+        const key = `${dimension}:${event[dimension]}`;
+        const row = groups.get(key) || { [dimension]: event[dimension], clicks_7: 0, clicks_30: 0, affiliate_7: 0, affiliate_30: 0 };
+        row.clicks_30++;
+        if (time >= since7) row.clicks_7++;
+        if (event.store_id === "mercadolibre") {
+          row.affiliate_30++;
+          if (time >= since7) row.affiliate_7++;
+        }
+        groups.set(key, row);
+      }
+    }
+    return { rows: [...groups.values()] };
+  }
   if (sql.startsWith("SELECT COUNT(*) FROM olfactory_notes")) {
     return { rows: [{ count: String(memoryStore.olfactoryNotes.length) }] };
   }
@@ -337,75 +485,155 @@ function memoryQuery(text, params = []) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     return { rows: user ? [userToPgRow(user)] : [] };
   }
+  if (sql.includes("new_last_7_days") && sql.includes("FROM users")) {
+    const [todayStart, tomorrowStart, weekAgo] = params.map((value) => new Date(value).getTime());
+    const created = memoryStore.users.map((user) => new Date(user.created_at || user.createdAt || Date.now()).getTime());
+    return {
+      rows: [{
+        total: created.length,
+        new_today: created.filter((time) => time >= todayStart && time < tomorrowStart).length,
+        new_last_7_days: created.filter((time) => time >= weekAgo).length,
+      }],
+    };
+  }
+  if (sql.includes("AS day") && sql.includes("FROM analytics_events")) {
+    const since = new Date(params[0]).getTime();
+    const counts = new Map();
+    for (const event of memoryStore.analyticsEvents) {
+      if (new Date(event.occurred_at).getTime() < since) continue;
+      const day = new Date(event.occurred_at).toISOString().slice(0, 10);
+      counts.set(day, (counts.get(day) || 0) + 1);
+    }
+    return { rows: [...counts].map(([day, views]) => ({ day, views })) };
+  }
+  if (sql.includes("unique_pages") && sql.includes("FROM analytics_events")) {
+    const [from, to] = params.map((value) => new Date(value).getTime());
+    const pages = new Map();
+    for (const event of memoryStore.analyticsEvents) {
+      const time = new Date(event.occurred_at).getTime();
+      if (time < from || time >= to) continue;
+      const current = pages.get(event.page) || { page: event.page, views: 0, first: time };
+      current.views += 1;
+      current.first = Math.min(current.first, time);
+      pages.set(event.page, current);
+    }
+    const rows = [...pages.values()]
+      .sort((a, b) => b.views - a.views || a.first - b.first || String(a.page).localeCompare(String(b.page)))
+      .slice(0, 5)
+      .map(({ page, views }) => ({ page, views, unique_pages: pages.size }));
+    return { rows };
+  }
   if (sql.includes("SELECT created_at FROM users")) {
     return { rows: memoryStore.users.map(user => ({ created_at: user.created_at || user.createdAt || new Date().toISOString() })) };
   }
   if (sql.includes("INSERT INTO analytics_events")) {
     memoryStore.analyticsEvents.push({ event_type: params[0], page: params[1], occurred_at: new Date().toISOString() });
+    savePersistentFallback();
     return { rows: [] };
   }
   if (sql.includes("FROM analytics_events WHERE occurred_at")) {
     const since = new Date(params[0]).getTime();
     return { rows: memoryStore.analyticsEvents.filter(event => new Date(event.occurred_at).getTime() >= since) };
   }
+  if (sql.includes("INSERT INTO reviews")) {
+    const nextId = memoryStore.reviews.reduce((max, review) => Math.max(max, Number(review.id)), 0) + 1;
+    const review = { id: String(nextId), name: params[0], body: params[1], approved: false, created_at: new Date().toISOString() };
+    memoryStore.reviews.push(review);
+    savePersistentFallback();
+    return { rows: [review] };
+  }
+  if (sql.includes("FROM reviews WHERE approved = ")) {
+    const approved = sql.includes("approved = true");
+    const rows = memoryStore.reviews
+      .filter(review => review.approved === approved)
+      .sort((a, b) => (approved ? b.created_at.localeCompare(a.created_at) : a.created_at.localeCompare(b.created_at)));
+    return { rows: params[0] ? rows.slice(0, params[0]) : rows };
+  }
+  if (sql.includes("UPDATE reviews SET approved = true WHERE id = $1")) {
+    const review = memoryStore.reviews.find(item => item.id === String(params[0]));
+    if (review) review.approved = true;
+    savePersistentFallback();
+    return { rows: review ? [review] : [], rowCount: review ? 1 : 0 };
+  }
+  if (sql.includes("DELETE FROM reviews WHERE id = $1")) {
+    const before = memoryStore.reviews.length;
+    memoryStore.reviews = memoryStore.reviews.filter(item => item.id !== String(params[0]));
+    savePersistentFallback();
+    return { rows: [], rowCount: before - memoryStore.reviews.length };
+  }
+  if (sql.includes("FROM app_metadata WHERE starts_with(key, $1)")) {
+    return { rows: [...memoryStore.appMetadata.entries()]
+      .filter(([key]) => key.startsWith(params[0]))
+      .map(([key, value]) => ({ key, value })) };
+  }
   if (sql.includes("FROM app_metadata WHERE key = $1")) {
     const value = memoryStore.appMetadata.get(params[0]);
     return { rows: value === undefined ? [] : [{ value }] };
   }
   if (sql.includes("INSERT INTO app_metadata")) {
+    if (sql.includes("DO NOTHING") && memoryStore.appMetadata.has(params[0])) return { rows: [] };
     memoryStore.appMetadata.set(params[0], params[1]);
+    savePersistentFallback();
     return { rows: [] };
   }
   if (sql.includes("INSERT INTO users")) {
+    const hasGoogleFields = sql.includes("google_id");
     const user = {
       id: params[0],
       name: params[1],
       email: params[2],
       password_hash: params[3],
-      google_id: params[4],
-      picture: params[5],
-      role: params[6],
-      city: params[7] ? JSON.parse(params[7]) : null,
-      favorites: params[8] ? JSON.parse(params[8]) : [],
-      scent_preferences: params[9] ? JSON.parse(params[9]) : null,
-      created_at: params[10],
+      google_id: hasGoogleFields ? params[4] : null,
+      picture: hasGoogleFields ? params[5] : null,
+      role: hasGoogleFields ? params[6] : params[4],
+      favorites: hasGoogleFields ? (params[7] ? JSON.parse(params[7]) : []) : (params[5] ? JSON.parse(params[5]) : []),
+      scent_preferences: hasGoogleFields ? (params[8] ? JSON.parse(params[8]) : null) : (params[6] ? JSON.parse(params[6]) : null),
+      created_at: hasGoogleFields ? params[9] : params[7],
     };
     memoryStore.users.push(user);
+    savePersistentFallback();
     return { rows: [userToPgRow(user)] };
   }
   if (sql.includes("UPDATE users SET city = $2 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.city = params[1] ? JSON.parse(params[1]) : null;
+    if (user) savePersistentFallback();
     return { rows: user ? [userToPgRow(user)] : [] };
   }
   if (sql.includes("UPDATE users SET name = $2 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.name = params[1];
+    if (user) savePersistentFallback();
     return { rows: user ? [userToPgRow(user)] : [] };
   }
   if (sql.includes("UPDATE users SET password_hash = $2 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.password_hash = params[1];
+    if (user) savePersistentFallback();
     return { rows: user ? [userToPgRow(user)] : [] };
   }
   if (sql.includes("UPDATE users SET session_version = session_version + 1 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.session_version = Number(user.session_version || user.sessionVersion || 0) + 1;
+    if (user) savePersistentFallback();
     return { rows: user ? [{ session_version: user.session_version }] : [] };
   }
   if (sql.includes("DELETE FROM users WHERE id = $1")) {
     const index = memoryStore.users.findIndex((u) => u.id === params[0]);
     if (index >= 0) memoryStore.users.splice(index, 1);
+    if (index >= 0) savePersistentFallback();
     return { rows: [], rowCount: index >= 0 ? 1 : 0 };
   }
   if (sql.includes("UPDATE users SET favorites = $2 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.favorites = params[1] ? JSON.parse(params[1]) : [];
+    if (user) savePersistentFallback();
     return { rows: user ? [userToPgRow(user)] : [] };
   }
   if (sql.includes("UPDATE users SET scent_preferences = $2 WHERE id = $1")) {
     const user = memoryStore.users.find((u) => u.id === params[0]);
     if (user) user.scent_preferences = params[1] ? JSON.parse(params[1]) : null;
+    if (user) savePersistentFallback();
     return { rows: user ? [userToPgRow(user)] : [] };
   }
   if (sql.includes("UPDATE users SET google_id =")) {
@@ -413,8 +641,43 @@ function memoryQuery(text, params = []) {
     if (user) {
       if (params[0]) user.google_id = params[0];
       if (params[1]) user.picture = params[1];
+      savePersistentFallback();
     }
     return { rows: user ? [userToPgRow(user)] : [] };
+  }
+  if (sql.includes('AS "mockPrice"') && sql.includes("FROM scraped_products WHERE source = $1")) {
+    const [source, limit = 10000] = params;
+    const rows = Array.from(memoryStore.scrapedProducts.values())
+      .filter((p) => p.source === source)
+      .slice(0, limit)
+      .map((p) => ({
+        source: p.source,
+        sku: p.sku,
+        brand: p.brand,
+        name: p.name,
+        price: p.price,
+        presentation: p.presentation,
+        imageUrl: p.image_url ?? p.imageUrl,
+        available: p.available,
+        url: p.product_url ?? p.url,
+        description: p.description ?? null,
+        mockPrice: Boolean((typeof p.raw_json === "string" ? JSON.parse(p.raw_json) : p.raw_json)?.mockPrice),
+      }));
+    return { rows };
+  }
+  if (sql.includes("FROM scraped_products GROUP BY source")) {
+    const bySource = new Map();
+    for (const p of memoryStore.scrapedProducts.values()) {
+      const current = bySource.get(p.source) || { count: 0, lastSeenAt: "" };
+      current.count += 1;
+      if (String(p.last_seen_at || "") > current.lastSeenAt) current.lastSeenAt = String(p.last_seen_at || "");
+      bySource.set(p.source, current);
+    }
+    return { rows: [...bySource].map(([source, { count, lastSeenAt }]) => ({ source, fingerprint: `${count}|${lastSeenAt}` })) };
+  }
+  // El respaldo en memoria no guarda snapshots ni perfumes de una sola tienda.
+  if (sql.includes("catalog_snapshots") || sql.includes("catalog_singles")) {
+    return { rows: [] };
   }
   if (sql.includes("FROM scraped_products WHERE source = $1")) {
     const source = params[0];
@@ -424,31 +687,122 @@ function memoryQuery(text, params = []) {
       .slice(0, limit);
     return { rows: list };
   }
-  if (sql.includes("INSERT INTO scraped_products")) {
-    const key = `${params[0]}:${params[1]}`;
-    const prod = {
-      source: params[0],
-      sku: params[1],
-      brand: params[2],
-      name: params[3],
-      price: params[4],
-      currency: params[5],
-      presentation: params[6],
-      image_url: params[7],
-      available: params[8],
-      product_url: params[9],
-      raw_json: params[10] ? JSON.parse(params[10]) : {},
-      first_seen_at: params[11],
-      last_seen_at: params[12],
+  if (sql.includes("FROM price_history WHERE source = $1 AND sku = $2")) {
+    const [source, sku, days] = params;
+    const cutoff = new Date();
+    cutoff.setUTCDate(cutoff.getUTCDate() - Number(days || 30));
+    return {
+      rows: Array.from([...memoryStore.priceHistory.values()]
+        .filter((entry) => entry.source === source && entry.sku === sku && new Date(entry.observed_on) >= cutoff)
+        .reduce((latestByDay, entry) => {
+          const current = latestByDay.get(entry.observed_on);
+          if (!current || new Date(entry.observed_at) > new Date(current.observed_at)) latestByDay.set(entry.observed_on, entry);
+          return latestByDay;
+        }, new Map()).values())
+        .sort((a, b) => a.observed_on.localeCompare(b.observed_on)),
     };
-    memoryStore.scrapedProducts.set(key, prod);
-    return { rows: [prod] };
+  }
+  if (sql.includes("PERCENTILE_CONT") && sql.includes("FROM price_history")) {
+    const [days, excludeRecentDays, minDays, maxPrice] = params.map(Number);
+    const dayStart = (offset) => {
+      const date = new Date();
+      date.setUTCHours(0, 0, 0, 0);
+      date.setUTCDate(date.getUTCDate() - offset);
+      return date;
+    };
+    const from = dayStart(days);
+    const until = dayStart(excludeRecentDays);
+    const latestByDay = new Map();
+    for (const entry of [...memoryStore.priceHistory.values()]) {
+      const day = new Date(entry.observed_on);
+      if (day < from || day >= until || !(entry.price < maxPrice)) continue;
+      const key = `${entry.source}\u0000${entry.sku}\u0000${entry.observed_on}`;
+      const current = latestByDay.get(key);
+      if (!current || new Date(entry.observed_at) > new Date(current.observed_at)) latestByDay.set(key, entry);
+    }
+    const pricesByOffer = new Map();
+    for (const entry of latestByDay.values()) {
+      const key = `${entry.source}\u0000${entry.sku}`;
+      if (!pricesByOffer.has(key)) pricesByOffer.set(key, { source: entry.source, sku: entry.sku, prices: [] });
+      pricesByOffer.get(key).prices.push(Number(entry.price));
+    }
+    const rows = [];
+    for (const { source, sku, prices } of pricesByOffer.values()) {
+      if (prices.length < minDays) continue;
+      const sorted = prices.sort((a, b) => a - b);
+      const middle = Math.floor(sorted.length / 2);
+      const refPrice = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+      rows.push({ source, sku, refPrice, minPrice: sorted[0], days: sorted.length });
+    }
+    return { rows };
+  }
+  if (sql.includes("DELETE FROM price_history WHERE source = $1")) {
+    const [source, days] = params;
+    const cutoff = new Date();
+    cutoff.setUTCDate(cutoff.getUTCDate() - Number(days));
+    const cutoffKey = cutoff.toISOString().slice(0, 10);
+    let rowCount = 0;
+    for (const [key, entry] of memoryStore.priceHistory) {
+      if (entry.source === source && String(entry.observed_on).slice(0, 10) < cutoffKey) {
+        memoryStore.priceHistory.delete(key);
+        rowCount += 1;
+      }
+    }
+    if (rowCount) savePersistentFallback();
+    return { rows: [], rowCount };
+  }
+  if (sql.includes("INSERT INTO price_history")) {
+    const rows = [];
+    for (let offset = 0; offset < params.length; offset += 7) {
+      const values = params.slice(offset, offset + 7);
+      const entry = {
+        source: values[0],
+        sku: values[1],
+        observed_on: values[2],
+        price: values[3],
+        currency: values[4],
+        available: values[5],
+        observed_at: values[6],
+      };
+      memoryStore.priceHistory.set(`${entry.source}:${entry.sku}:${entry.observed_on}`, entry);
+      rows.push(entry);
+    }
+    savePersistentFallback();
+    return { rows };
+  }
+  if (sql.includes("INSERT INTO scraped_products")) {
+    const rows = [];
+    for (let offset = 0; offset < params.length; offset += 14) {
+      const values = params.slice(offset, offset + 14);
+      const key = `${values[0]}:${values[1]}`;
+      const prod = {
+        source: values[0],
+        sku: values[1],
+        brand: values[2],
+        name: values[3],
+        price: values[4],
+        currency: values[5],
+        presentation: values[6],
+        image_url: values[7],
+        available: values[8],
+        product_url: values[9],
+        description: values[10] || null,
+        raw_json: values[11] ? JSON.parse(values[11]) : {},
+        first_seen_at: values[12],
+        last_seen_at: values[13],
+      };
+      memoryStore.scrapedProducts.set(key, prod);
+      rows.push(prod);
+    }
+    savePersistentFallback();
+    return { rows };
   }
   if (sql.includes("DELETE FROM scraped_products WHERE source = $1")) {
     const source = params[0];
     for (const [key, val] of memoryStore.scrapedProducts.entries()) {
       if (val.source === source) memoryStore.scrapedProducts.delete(key);
     }
+    savePersistentFallback();
     return { rows: [] };
   }
   return { rows: [] };
@@ -464,7 +818,6 @@ function userToPgRow(u) {
     picture: u.picture || null,
     role: u.role || "customer",
     session_version: Number(u.session_version || u.sessionVersion || 0),
-    city: typeof u.city === "string" ? JSON.parse(u.city) : u.city,
     favorites: typeof u.favorites === "string" ? JSON.parse(u.favorites) : (u.favorites || []),
     scent_preferences: typeof u.scent_preferences === "string" ? JSON.parse(u.scent_preferences) : (u.scent_preferences || u.scentPreferences || null),
     created_at: u.created_at || u.createdAt || new Date().toISOString(),
@@ -473,6 +826,7 @@ function userToPgRow(u) {
 
 module.exports = {
   query,
+  transaction,
   initDatabase,
   getPool,
 };
