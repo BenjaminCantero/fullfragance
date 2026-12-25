@@ -20,7 +20,13 @@ la exclusión diaria usa la tabla `app_metadata` que la aplicación ya crea.
 
 ## Pasos exactos después del deploy
 
-1. Desplegar el PR en la rama de producción `Juan-valdebenito` en Render.
+1. Desplegar primero el backend en Render desde el repositorio y la rama que
+   tenga configurados el servicio. El desarrollo original vive en
+   `Juan-Valdebenito/FullFragance`, rama `Juan-valdebenito`; esta copia de
+   despliegue vive en `BenjaminCantero/fullfragance`, rama `main`, y Netlify
+   construye su carpeta `frontend`. Verificar que el backend incluya las rutas
+   `/api/telegram` antes de registrar el webhook; el deploy de Netlify por sí
+   solo no actualiza Render.
 2. En las variables de Render, conservar token y secreto existentes y agregar
    `BACKEND_PUBLIC_URL` con el origen público del backend. Mantener
    `TELEGRAM_CHANNEL_ID` vacío hasta preparar el canal.
@@ -43,7 +49,8 @@ la exclusión diaria usa la tabla `app_metadata` que la aplicación ya crea.
 5. Crear/preparar el canal y agregar `@FullFraganceBot` como administrador con
    permiso para publicar mensajes. Configurar `TELEGRAM_CHANNEL_ID` en Render
    y aplicar el redeploy/restart solicitado por Render.
-6. En GitHub → Settings → Secrets and variables → Actions, crear los **secrets**
+6. En `BenjaminCantero/fullfragance` → Settings → Secrets and variables → Actions,
+   crear los **secrets**
    `BACKEND_PUBLIC_URL` (mismo origen Render) y `TELEGRAM_WEBHOOK_SECRET` (mismo
    secreto). No se necesita el token del bot en GitHub.
 7. Habilitar la programación: crear la **variable** de repositorio
@@ -51,10 +58,11 @@ la exclusión diaria usa la tabla `app_metadata` que la aplicación ya crea.
    una vez para comprobar permisos del canal. La ejecución manual publica ese día;
    el próximo disparo del mismo día no vuelve a publicar.
 
-GitHub ejecuta workflows programados desde la **rama predeterminada**. Si todavía
-es `main`, cambiar la predeterminada a `Juan-valdebenito`, o incorporar este archivo
-de workflow a la rama predeterminada antes de habilitarlo. No sustituir el código
-de producción por el `main` antiguo. GitHub puede retrasar las ejecuciones; las
+GitHub ejecuta workflows programados desde la **rama predeterminada**, `main`
+en este repositorio. Incorporar el PR a `main` antes de habilitar el workflow;
+no cambiar la rama predeterminada a `Juan-valdebenito`. Si el repositorio de
+desarrollo ya tiene este programador habilitado, deshabilitarlo allí antes de
+habilitar el de esta copia: usar un único programador. GitHub puede retrasar las ejecuciones; las
 10:00 son la hora objetivo, no una garantía de entrega al minuto.
 
 ## Post diario y horario chileno
